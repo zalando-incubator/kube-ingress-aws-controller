@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"testing"
@@ -9,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zalando-incubator/kube-ingress-aws-controller/certs"
+	"github.com/zalando-incubator/kube-ingress-aws-controller/certs/fake"
 	"github.com/zalando-incubator/kube-ingress-aws-controller/kubernetes"
 )
 
@@ -85,49 +85,38 @@ func TestDefaultLoadSettings(t *testing.T) {
 	require.Equal(t, fmt.Sprintf("*%s", kubernetes.DefaultClusterLocalDomain), defaultInternalDomains)
 }
 
-type fakeCertificatesProvider struct {
-	source        string
-	certFilterTag string
+type fakeCertificatesProviderFactory struct {
+	acm, iam                   *fake.CertificateProvider
+	acmFilterTag, iamFilterTag string
 }
 
-func (p *fakeCertificatesProvider) GetCertificates(context.Context) ([]*certs.CertificateSummary, error) {
-	return nil, nil
+func (f *fakeCertificatesProviderFactory) NewACMCertificateProvider(certFilterTag string) certs.CertificatesProvider {
+	f.acmFilterTag = certFilterTag
+	return f.acm
 }
 
-type fakeCertificatesProviderFactory struct{}
-
-func (fakeCertificatesProviderFactory) NewACMCertificateProvider(certFilterTag string) certs.CertificatesProvider {
-	return &fakeCertificatesProvider{source: "acm", certFilterTag: certFilterTag}
-}
-
-func (fakeCertificatesProviderFactory) NewIAMCertificateProvider(certFilterTag string) certs.CertificatesProvider {
-	return &fakeCertificatesProvider{source: "iam", certFilterTag: certFilterTag}
+func (f *fakeCertificatesProviderFactory) NewIAMCertificateProvider(certFilterTag string) certs.CertificatesProvider {
+	f.iamFilterTag = certFilterTag
+	return f.iam
 }
 
 func TestCertificatesProviders(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		disableIAM bool
-		want       []certs.CertificatesProvider
-	}{
-		{
-			name: "ACM and IAM by default",
-			want: []certs.CertificatesProvider{
-				&fakeCertificatesProvider{source: "acm", certFilterTag: "team=a"},
-				&fakeCertificatesProvider{source: "iam", certFilterTag: "team=a"},
-			},
-		},
-		{
-			name:       "only ACM when IAM is disabled",
-			disableIAM: true,
-			want: []certs.CertificatesProvider{
-				&fakeCertificatesProvider{source: "acm", certFilterTag: "team=a"},
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := certificatesProviders(fakeCertificatesProviderFactory{}, "team=a", tc.disableIAM)
-			require.Equal(t, tc.want, got)
-		})
-	}
+	t.Run("ACM and IAM by default", func(t *testing.T) {
+		f := &fakeCertificatesProviderFactory{acm: &fake.CertificateProvider{}, iam: &fake.CertificateProvider{}}
+		got := certificatesProviders(f, "team=a", false)
+		require.Len(t, got, 2)
+		require.Same(t, f.acm, got[0])
+		require.Same(t, f.iam, got[1])
+		require.Equal(t, "team=a", f.acmFilterTag)
+		require.Equal(t, "team=a", f.iamFilterTag)
+	})
+
+	t.Run("only ACM when IAM is disabled", func(t *testing.T) {
+		f := &fakeCertificatesProviderFactory{acm: &fake.CertificateProvider{}, iam: &fake.CertificateProvider{}}
+		got := certificatesProviders(f, "team=a", true)
+		require.Len(t, got, 1)
+		require.Same(t, f.acm, got[0])
+		require.Equal(t, "team=a", f.acmFilterTag)
+		require.Empty(t, f.iamFilterTag)
+	})
 }
