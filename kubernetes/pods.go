@@ -1,13 +1,14 @@
 package kubernetes
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
-	"sync"
+	"slices"
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"github.com/zalando-incubator/kube-ingress-aws-controller/aws"
 	corev1 "k8s.io/api/core/v1"
 	apisv1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -17,81 +18,99 @@ import (
 
 const resyncInterval = 1 * time.Minute
 
-// PodInformer is a event handler for Pod events registered to, that builds a local list of valid and relevant pods
-// and sends an event to the endpoint channel, triggering a resync of the targets.
-func (a *Adapter) PodInformer(ctx context.Context, endpointChan chan<- []string) (err error) {
-	podEndpoints := sync.Map{}
-
+// PodInformer sends snapshots of the endpoints of selected Pods when they change.
+func (a *Adapter) PodInformer(ctx context.Context, endpointChan chan<- []aws.CNIEndpoint) error {
 	log.Infof("Watching for Pods with labelselector %s in namespace %s", a.cniPodLabelSelector, a.cniPodNamespace)
 	factory := informers.NewSharedInformerFactoryWithOptions(a.clientset, resyncInterval, informers.WithNamespace(a.cniPodNamespace),
 		informers.WithTweakListOptions(func(options *apisv1.ListOptions) { options.LabelSelector = a.cniPodLabelSelector }))
 
-	informer := factory.Core().V1().Pods().Informer()
+	pods := factory.Core().V1().Pods()
+	informer := pods.Informer()
+	// Events invalidate a snapshot; read the current cache rather than relying
+	// on event contents (in particular, Delete may carry a tombstone).
+	changed := make(chan struct{}, 1)
+	invalidate := func(interface{}) {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
+	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    invalidate,
+		UpdateFunc: func(_, pod interface{}) { invalidate(pod) },
+		DeleteFunc: invalidate,
+	}); err != nil {
+		return fmt.Errorf("adding pod event handler: %w", err)
+	}
 	factory.Start(ctx.Done())
 	if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
-		return fmt.Errorf("timed out waiting for caches to sync")
+		return ctx.Err()
 	}
 
-	// list warms the pod cache and verifies whether pods for given specs can be found, preventing to fail silently
-	var podList []*corev1.Pod
+	var last []aws.CNIEndpoint
 	for {
-		podList, err = factory.Core().V1().Pods().Lister().List(labels.Everything())
-		if err == nil && len(podList) > 0 {
-			break
+		list, err := pods.Lister().List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("listing pods from informer cache: %w", err)
 		}
-		log.Errorf("Error listing Pods with labelselector %s in namespace %s: %v", a.cniPodNamespace, a.cniPodLabelSelector, err)
-		time.Sleep(resyncInterval)
-	}
-	for _, pod := range podList {
-		if !isPodTerminating(pod) && isPodRunning(pod) {
-			podEndpoints.Store(pod.Name, pod.Status.PodIP)
+		endpoints := podEndpoints(list, a.cniTargetPortName)
+		if last == nil || !slices.Equal(last, endpoints) {
+			select {
+			case endpointChan <- endpoints:
+				last = endpoints
+			case <-ctx.Done():
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-changed:
 		}
 	}
-	queueEndpoints(&podEndpoints, endpointChan)
-
-	// delta triggered updates
-	_, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		UpdateFunc: func(_, newResource interface{}) {
-			pod, ok := newResource.(*corev1.Pod)
-			if !ok {
-				log.Printf("cannot cast object to corev1.Pod %v", newResource)
-				return
-			}
-			switch {
-
-			case isPodTerminating(pod):
-				name, exists := podEndpoints.LoadAndDelete(pod.Name)
-				if !exists {
-					return
-				}
-				log.Infof("Deleted pod: %s IP: %s", pod.Name, name)
-				queueEndpoints(&podEndpoints, endpointChan)
-
-			case isPodRunning(pod):
-				if _, isStored := podEndpoints.LoadOrStore(pod.Name, pod.Status.PodIP); isStored {
-					return
-				}
-				log.Infof("New discovered pod: %s IP: %s", pod.Name, pod.Status.PodIP)
-				queueEndpoints(&podEndpoints, endpointChan)
-			}
-		},
-	})
-	if err != nil {
-		log.Errorf("Error adding event handler to informer: %v", err)
-	}
-
-	<-ctx.Done()
-	return nil
 }
 
-func queueEndpoints(podEndpoints *sync.Map, endpointChan chan<- []string) {
-	podList := []string{}
-	podEndpoints.Range(func(key, value interface{}) bool {
-		podList = append(podList, value.(string))
-		return true
+func podEndpoints(pods []*corev1.Pod, portName string) []aws.CNIEndpoint {
+	endpoints := make([]aws.CNIEndpoint, 0, len(pods))
+	for _, pod := range pods {
+		if !isPodTerminating(pod) && isPodRunning(pod) {
+			endpoints = append(endpoints, aws.CNIEndpoint{IP: pod.Status.PodIP, Port: namedTCPPort(pod, portName)})
+		}
+	}
+	slices.SortFunc(endpoints, func(a, b aws.CNIEndpoint) int {
+		if c := cmp.Compare(a.IP, b.IP); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Port, b.Port)
 	})
-	sort.StringSlice(podList).Sort()
-	endpointChan <- podList
+	return slices.Compact(endpoints)
+}
+
+func namedTCPPort(pod *corev1.Pod, name string) int32 {
+	if name == "" {
+		return 0
+	}
+	find := func(ports []corev1.ContainerPort) int32 {
+		for _, port := range ports {
+			if port.Name == name && (port.Protocol == corev1.ProtocolTCP || port.Protocol == "") && port.ContainerPort > 0 && port.ContainerPort <= 65535 {
+				return port.ContainerPort
+			}
+		}
+		return 0
+	}
+	for _, container := range pod.Spec.Containers {
+		if port := find(container.Ports); port != 0 {
+			return port
+		}
+	}
+	for _, container := range pod.Spec.InitContainers {
+		if container.RestartPolicy != nil && *container.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			if port := find(container.Ports); port != 0 {
+				return port
+			}
+		}
+	}
+	return 0
 }
 
 // intermediate states à la kubectl https://github.com/kubernetes/kubernetes/blob/76cdb57ccfbfebc689fbce45f289add8a0562e07/pkg/printers/internalversion/printers.go#L839

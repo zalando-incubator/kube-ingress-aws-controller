@@ -822,7 +822,8 @@ means that Skipper or any other traffic router you're using needs to be
 listening on that port.
 
 If you want to change the default ports, you can control it using the
-`-target-port` and `-health-check-port` flags.
+`--target-port` and `--health-check-port` flags. In AWS CNI mode you can also
+[resolve a named target port per Pod](#named-target-ports).
 
 If you want to use an HTTPS enabled target port, use the `-target-https` flag.
 This will only affect ALBs, NLBs ignore this flag. When combined with
@@ -876,6 +877,31 @@ being managed through a target group type is `ip`, which means there is no neces
 - The registration and deregistration is synced with the pod lifecycle, hence a pod in terminating phase is deregistered
   from the target group before shut down.
 - Ingress pods are not bound to nodes in CNI mode and the deployment can scale independently.
+
+### Named target ports
+
+In AWSCNI mode, set `--target-port-name=web` to resolve the TCP container port
+named `web` on each selected Pod. For example, one Pod can declare
+`name: web`, `containerPort: 8080`, `protocol: TCP` while another declares the
+same name on port `8081`. Each Pod is registered using its own IP and port.
+Pods without a matching TCP port are not registered in groups that use the
+named port. HostPort and Legacy modes still use numeric `--target-port` only.
+
+`--target-port` still supplies the numeric default port for the main target
+group in CloudFormation. Named targets override that default at registration
+time. If the HTTP listener forwards traffic and you specify an explicit
+`--alb-http-target-port` or `--nlb-http-target-port`, that listener uses a
+separate group with the configured numeric port, even if it equals
+`--target-port`. Pods do not need the named port to be registered in that
+numeric HTTP group. For NLBs, the HTTP listener also requires
+`--nlb-http-enabled`. Without an explicit HTTP override, a forwarding HTTP
+listener shares the main group and its named targets. On an existing shared
+stack with an explicit HTTP override, CloudFormation must create the separate
+HTTP group before the controller switches the main group to named targets.
+
+The independent `--health-check-port` remains numeric (default `9999`). It is
+not resolved from the Pod port name or changed to use each target's traffic
+port. Make sure every registered Pod serves health checks on that numeric port.
 
 ### Configuration options
 

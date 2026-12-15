@@ -526,6 +526,7 @@ func TestFindManagedStacks(t *testing.T) {
 						"cert-arn": {},
 					},
 					TargetGroupARNs:          []string{"tg-arn", "http-tg-arn"},
+					httpTargetGroupARN:       "http-tg-arn",
 					targetGroupIPAddressType: DefaultTargetGroupIPAddressType,
 					tags: map[string]string{
 						kubernetesCreatorTag:                 DefaultControllerID,
@@ -801,6 +802,7 @@ func TestGetStack(t *testing.T) {
 				DNSName:                  "example.com",
 				CertificateARNs:          map[string]time.Time{"cert-arn": {}},
 				TargetGroupARNs:          []string{"tg-arn", "tg-http-arn"},
+				httpTargetGroupARN:       "tg-http-arn",
 				targetGroupIPAddressType: DefaultTargetGroupIPAddressType,
 				tags: map[string]string{
 					kubernetesCreatorTag:                 DefaultControllerID,

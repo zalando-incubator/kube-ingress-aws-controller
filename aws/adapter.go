@@ -49,6 +49,7 @@ type Adapter struct {
 	nlbHealthyThresholdCount    uint
 	targetType                  elbv2Types.TargetTypeEnum
 	targetPort                  uint
+	targetPortName              string
 	albHTTPTargetPort           uint
 	nlbHTTPTargetPort           uint
 	targetHTTPS                 bool
@@ -88,7 +89,7 @@ type Adapter struct {
 
 type TargetCNIconfig struct {
 	Enabled       bool
-	TargetGroupCh chan []string
+	TargetGroupCh chan []CNITargetGroup
 }
 
 type manifest struct {
@@ -294,7 +295,7 @@ func NewAdapter(ctx context.Context, clusterID, newControllerID, vpcID string, d
 		customFilter:               DefaultCustomFilter,
 		TargetCNI: &TargetCNIconfig{
 			Enabled:       false,
-			TargetGroupCh: make(chan []string, 10),
+			TargetGroupCh: make(chan []CNITargetGroup, 10),
 		},
 		targetGroupProtocolVersion: DefaultTargetGroupProtocolVersion,
 	}
@@ -365,6 +366,12 @@ func (a *Adapter) WithNlbHealthyThresholdCount(count uint) *Adapter {
 // the resources created by the adapter
 func (a *Adapter) WithTargetPort(port uint) *Adapter {
 	a.targetPort = port
+	return a
+}
+
+// WithTargetPortName enables per-Pod port overrides in AWSCNI mode.
+func (a *Adapter) WithTargetPortName(name string) *Adapter {
+	a.targetPortName = name
 	return a
 }
 
@@ -773,25 +780,41 @@ func (a *Adapter) GetStackLBStates(ctx context.Context, stacks []*Stack) ([]*Sta
 // instances (that do not belong to ASG) in relevant Target Groups.
 func (a *Adapter) UpdateTargetGroupsAndAutoScalingGroups(ctx context.Context, stacks []*Stack, problems *problem.List) {
 	allTargetGroupARNs := make([]string, 0, len(stacks))
+	stacksByTargetGroup := make(map[string]*Stack)
 	for _, stack := range stacks {
-		if len(stack.TargetGroupARNs) > 0 {
-			allTargetGroupARNs = append(allTargetGroupARNs, stack.TargetGroupARNs...)
+		for _, arn := range stack.TargetGroupARNs {
+			allTargetGroupARNs = append(allTargetGroupARNs, arn)
+			stacksByTargetGroup[arn] = stack
 		}
 	}
-	// split the full list into TG types
-	targetTypesARNs, err := categorizeTargetTypeInstance(ctx, a.elbv2, allTargetGroupARNs)
+	targetGroups, err := categorizeTargetGroups(ctx, a.elbv2, allTargetGroupARNs)
 	if err != nil {
-		problems.Add("failed to categorize Target Type Instance: %w", err)
+		problems.Add("failed to categorize target groups: %w", err)
 		return
 	}
 
-	// update the CNI TG list
+	ipGroups := targetGroups[elbv2Types.TargetTypeEnumIp]
+	ipGroupARNs := make([]string, 0, len(ipGroups))
+	cniGroups := make([]CNITargetGroup, 0, len(ipGroups))
+	for _, group := range ipGroups {
+		arn := aws.ToString(group.TargetGroupArn)
+		ipGroupARNs = append(ipGroupARNs, arn)
+		stack := stacksByTargetGroup[arn]
+		// Keep the shared group numeric until an explicitly configured HTTP
+		// listener has its own group; otherwise it would use the named port.
+		useNamedPort := a.targetPortName != "" && arn != stack.httpTargetGroupARN && !a.NeedsSeparateHTTPTargetGroup(stack)
+		cniGroups = append(cniGroups, CNITargetGroup{ARN: arn, DefaultPort: aws.ToInt32(group.Port), UseNamedPort: useNamedPort})
+	}
 	if a.TargetCNI.Enabled {
-		a.TargetCNI.TargetGroupCh <- targetTypesARNs[elbv2Types.TargetTypeEnumIp]
+		select {
+		case a.TargetCNI.TargetGroupCh <- cniGroups:
+		case <-ctx.Done():
+			return
+		}
 	}
 
 	// remove the IP TGs from the list keeping all other TGs including problematic #127 and nonexistent #436
-	targetGroupARNs := difference(allTargetGroupARNs, targetTypesARNs[elbv2Types.TargetTypeEnumIp])
+	targetGroupARNs := difference(allTargetGroupARNs, ipGroupARNs)
 
 	ownerTags := map[string]string{
 		clusterIDTagPrefix + a.ClusterID(): resourceLifecycleOwned,
@@ -917,7 +940,8 @@ func (a *Adapter) CreateStack(ctx context.Context, certificateARNs []string, sch
 			statusCode:  a.denyInternalRespStatusCode,
 			contentType: a.denyInternalRespContentType,
 		},
-		targetGroupProtocolVersion: a.targetGroupProtocolVersion,
+		targetGroupProtocolVersion:   a.targetGroupProtocolVersion,
+		forceSeparateHTTPTargetGroup: a.namedPortNeedsSeparateHTTP(loadBalancerType),
 	}
 
 	return createStack(ctx, a.cloudformation, spec)
@@ -990,7 +1014,8 @@ func (a *Adapter) UpdateStack(ctx context.Context, stackName string, certificate
 			statusCode:  a.denyInternalRespStatusCode,
 			contentType: a.denyInternalRespContentType,
 		},
-		targetGroupProtocolVersion: a.targetGroupProtocolVersion,
+		targetGroupProtocolVersion:   a.targetGroupProtocolVersion,
+		forceSeparateHTTPTargetGroup: a.namedPortNeedsSeparateHTTP(loadBalancerType),
 	}
 
 	return updateStack(ctx, a.cloudformation, spec)
@@ -1003,6 +1028,26 @@ func (a *Adapter) httpTargetPort(loadBalancerType string) uint {
 		return a.nlbHTTPTargetPort
 	}
 	return a.targetPort
+}
+
+func (a *Adapter) namedPortNeedsSeparateHTTP(loadBalancerType string) bool {
+	if a.targetPortName == "" || a.targetType != elbv2Types.TargetTypeEnumIp {
+		return false
+	}
+	switch loadBalancerType {
+	case LoadBalancerTypeNetwork:
+		return a.nlbHTTPEnabled && a.nlbHTTPTargetPort != 0
+	case LoadBalancerTypeApplication:
+		return !a.httpRedirectToHTTPS && a.albHTTPTargetPort != 0
+	default:
+		return false
+	}
+}
+
+// NeedsSeparateHTTPTargetGroup reports whether a shared listener group must be
+// split to keep explicit HTTP routing numeric in AWSCNI named-port mode.
+func (a *Adapter) NeedsSeparateHTTPTargetGroup(stack *Stack) bool {
+	return stack != nil && stack.httpTargetGroupARN == "" && a.namedPortNeedsSeparateHTTP(stack.LoadBalancerType)
 }
 
 func (a *Adapter) httpDisabled(loadBalancerType string) bool {
@@ -1284,41 +1329,6 @@ func nonTargetedASGs(ownedASGs, targetedASGs map[string]*autoScalingGroupDetails
 	}
 
 	return nonTargetedASGs
-}
-
-// SetTargetsOnCNITargetGroups implements desired state for CNI target groups
-// by polling the current list of targets thus creating a diff of what needs to be added and removed.
-func (a *Adapter) SetTargetsOnCNITargetGroups(ctx context.Context, endpoints, cniTargetGroupARNs []string) error {
-	log.Debugf("setting targets on CNI target groups: '%v'", cniTargetGroupARNs)
-	for _, targetGroupARN := range cniTargetGroupARNs {
-		tgh, err := a.elbv2.DescribeTargetHealth(ctx, &elbv2.DescribeTargetHealthInput{TargetGroupArn: &targetGroupARN})
-		if err != nil {
-			log.Errorf("unable to describe target health %v", err)
-			// continue for processing of the rest of the target groups
-			continue
-		}
-		registeredInstances := make([]string, len(tgh.TargetHealthDescriptions))
-		for i, target := range tgh.TargetHealthDescriptions {
-			registeredInstances[i] = *target.Target.Id
-		}
-		toRegister := difference(endpoints, registeredInstances)
-		if len(toRegister) > 0 {
-			log.Info("Registering CNI targets: ", toRegister)
-			err := registerTargetsOnTargetGroups(ctx, a.elbv2, []string{targetGroupARN}, toRegister)
-			if err != nil {
-				return err
-			}
-		}
-		toDeregister := difference(registeredInstances, endpoints)
-		if len(toDeregister) > 0 {
-			log.Info("Deregistering CNI targets: ", toDeregister)
-			err := deregisterTargetsOnTargetGroups(ctx, a.elbv2, []string{targetGroupARN}, toDeregister)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 // difference returns the elements in `a` that aren't in `b`.

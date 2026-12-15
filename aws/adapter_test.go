@@ -130,7 +130,7 @@ func TestUpdateTargetGroupsAndAutoScalingGroups(t *testing.T) {
 		elbv2Outputs           fake.ELBv2Outputs
 		asgOutputs             fake.ASGOutputs
 		wantProblem            bool
-		wantCNITargetGroupARN  []string
+		wantCNITargetGroups    []CNITargetGroup
 		checkObsoleteInstances bool
 		wantObsoleteInstances  []string
 	}{
@@ -227,11 +227,11 @@ func TestUpdateTargetGroupsAndAutoScalingGroups(t *testing.T) {
 			elbv2Outputs: fake.ELBv2Outputs{
 				DescribeTargetGroups: fake.R(&elbv2.DescribeTargetGroupsOutput{
 					TargetGroups: []elbv2Types.TargetGroup{
-						{TargetGroupArn: aws.String("tg-ip-1"), TargetType: elbv2Types.TargetTypeEnumIp},
+						{TargetGroupArn: aws.String("tg-ip-1"), TargetType: elbv2Types.TargetTypeEnumIp, Port: aws.Int32(8080)},
 					},
 				}, nil),
 			},
-			wantCNITargetGroupARN: []string{"tg-ip-1"},
+			wantCNITargetGroups: []CNITargetGroup{{ARN: "tg-ip-1", DefaultPort: 8080}},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -247,7 +247,7 @@ func TestUpdateTargetGroupsAndAutoScalingGroups(t *testing.T) {
 				},
 				TargetCNI: &TargetCNIconfig{
 					Enabled:       test.targetCNIEnabled,
-					TargetGroupCh: make(chan []string, 1),
+					TargetGroupCh: make(chan []CNITargetGroup, 1),
 				},
 			}
 
@@ -260,10 +260,10 @@ func TestUpdateTargetGroupsAndAutoScalingGroups(t *testing.T) {
 				assert.Empty(t, problems.Errors())
 			}
 
-			if test.wantCNITargetGroupARN != nil {
+			if test.wantCNITargetGroups != nil {
 				select {
 				case got := <-a.TargetCNI.TargetGroupCh:
-					assert.Equal(t, test.wantCNITargetGroupARN, got)
+					assert.Equal(t, test.wantCNITargetGroups, got)
 				default:
 					t.Fatal("expected a value on TargetGroupCh but got none")
 				}
@@ -1285,19 +1285,19 @@ func TestWithxlbHealthyThresholdCount(t *testing.T) {
 }
 
 func TestAdapter_SetTargetsOnCNITargetGroups(t *testing.T) {
-	tgARNs := []string{"asg1"}
+	groups := []CNITargetGroup{{ARN: "asg1", DefaultPort: 8080}}
 	thOut := elbv2.DescribeTargetHealthOutput{TargetHealthDescriptions: []elbv2Types.TargetHealthDescription{}}
 	m := &fake.ELBv2Client{
 		Outputs: fake.ELBv2Outputs{
 			DescribeTargetHealth: fake.R(&thOut, nil),
-			RegisterTargets:      fake.R(fake.MockDeregisterTargetsOutput(), nil),
+			RegisterTargets:      fake.R(&elbv2.RegisterTargetsOutput{}, nil),
 			DeregisterTargets:    fake.R(fake.MockDeregisterTargetsOutput(), nil),
 		},
 	}
 	a := &Adapter{elbv2: m, TargetCNI: &TargetCNIconfig{}}
 
 	t.Run("adding a new endpoint", func(t *testing.T) {
-		require.NoError(t, a.SetTargetsOnCNITargetGroups(context.Background(), []string{"1.1.1.1"}, tgARNs))
+		require.NoError(t, a.SetTargetsOnCNITargetGroups(context.Background(), []CNIEndpoint{{IP: "1.1.1.1"}}, groups))
 		require.Equal(t, []*elbv2.RegisterTargetsInput{{
 			TargetGroupArn: aws.String("asg1"),
 			Targets:        []elbv2Types.TargetDescription{{Id: aws.String("1.1.1.1")}},
@@ -1311,7 +1311,7 @@ func TestAdapter_SetTargetsOnCNITargetGroups(t *testing.T) {
 		}
 		m.Rtinputs, m.Dtinputs = nil, nil
 
-		require.NoError(t, a.SetTargetsOnCNITargetGroups(context.Background(), []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"}, tgARNs))
+		require.NoError(t, a.SetTargetsOnCNITargetGroups(context.Background(), []CNIEndpoint{{IP: "1.1.1.1"}, {IP: "2.2.2.2"}, {IP: "3.3.3.3"}}, groups))
 		require.Equal(t, []elbv2Types.TargetDescription{
 			{Id: aws.String("2.2.2.2")},
 			{Id: aws.String("3.3.3.3")},
@@ -1327,7 +1327,7 @@ func TestAdapter_SetTargetsOnCNITargetGroups(t *testing.T) {
 		}}
 		m.Rtinputs, m.Dtinputs = nil, nil
 
-		require.NoError(t, a.SetTargetsOnCNITargetGroups(context.Background(), []string{"1.1.1.1", "3.3.3.3"}, tgARNs))
+		require.NoError(t, a.SetTargetsOnCNITargetGroups(context.Background(), []CNIEndpoint{{IP: "1.1.1.1"}, {IP: "3.3.3.3"}}, groups))
 		require.Equal(t, []*elbv2.RegisterTargetsInput(nil), m.Rtinputs)
 		require.Equal(t, []elbv2Types.TargetDescription{{Id: aws.String("2.2.2.2")}}, m.Dtinputs[0].Targets)
 	})
@@ -1340,7 +1340,7 @@ func TestAdapter_SetTargetsOnCNITargetGroups(t *testing.T) {
 		}}
 		m.Rtinputs, m.Dtinputs = nil, nil
 
-		require.NoError(t, a.SetTargetsOnCNITargetGroups(context.Background(), []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"}, tgARNs))
+		require.NoError(t, a.SetTargetsOnCNITargetGroups(context.Background(), []CNIEndpoint{{IP: "1.1.1.1"}, {IP: "2.2.2.2"}, {IP: "3.3.3.3"}}, groups))
 		require.Equal(t, []elbv2Types.TargetDescription{{Id: aws.String("3.3.3.3")}}, m.Rtinputs[0].Targets)
 		require.Equal(t, []elbv2Types.TargetDescription{{Id: aws.String("4.4.4.4")}}, m.Dtinputs[0].Targets)
 	})

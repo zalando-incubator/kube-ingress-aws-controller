@@ -31,6 +31,7 @@ type Adapter struct {
 	clientset                      kubernetes.Interface
 	cniPodNamespace                string
 	cniPodLabelSelector            string
+	cniTargetPortName              string
 	ingressClient                  *ingressClient
 	ingressFilters                 []string
 	ingressDefaultSecurityGroup    string
@@ -462,6 +463,12 @@ func (a *Adapter) GetConfigMap(namespace, name string) (*ConfigMap, error) {
 // the TargetCNIPodSelector config.
 func (a *Adapter) WithTargetCNIPodSelector(ns string, selector string) *Adapter {
 	a.cniPodNamespace, a.cniPodLabelSelector = ns, selector
+	return a
+}
+
+// WithTargetCNIPortName sets the optional named TCP port resolved by Pod discovery.
+func (a *Adapter) WithTargetCNIPortName(name string) *Adapter {
+	a.cniTargetPortName = name
 	return a
 }
 

@@ -9,9 +9,7 @@ import (
 	"io"
 	"net/http/httptest"
 	"os"
-	"reflect"
 	"sort"
-	"sync"
 	"testing"
 	"time"
 
@@ -2435,38 +2433,37 @@ func TestDoWorkPanicReturnsProblem(t *testing.T) {
 }
 
 func Test_cniEventHandler(t *testing.T) {
-	t.Run("handles messages from channels and calls update functions", func(t *testing.T) {
-		targetCNIcfg := &aws.TargetCNIconfig{TargetGroupCh: make(chan []string, 10)}
-		targetCNIcfg.TargetGroupCh <- []string{"bar", "baz"}
-		targetCNIcfg.TargetGroupCh <- []string{"foo"} // flush
-		mutex := &sync.Mutex{}
-		var targetSet, cniTGARNs []string
-		mockTargetSetter := func(_ context.Context, endpoints, cniTargetGroupARNs []string) error {
-			mutex.Lock()
-			targetSet = endpoints
-			cniTGARNs = cniTargetGroupARNs
-			mutex.Unlock()
-			return nil
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	groups := []aws.CNITargetGroup{{ARN: "main", UseNamedPort: true, DefaultPort: 9999}}
+	endpoints := []aws.CNIEndpoint{{IP: "192.0.2.10", Port: 8080}, {IP: "192.0.2.10", Port: 8081}}
+	config := &aws.TargetCNIconfig{TargetGroupCh: make(chan []aws.CNITargetGroup, 2)}
+	config.TargetGroupCh <- []aws.CNITargetGroup{{ARN: "obsolete"}}
+	config.TargetGroupCh <- groups
+	type update struct {
+		endpoints []aws.CNIEndpoint
+		groups    []aws.CNITargetGroup
+	}
+	updates := make(chan update, 1)
+	setTargets := func(ctx context.Context, endpoints []aws.CNIEndpoint, groups []aws.CNITargetGroup) error {
+		select {
+		case updates <- update{endpoints, groups}:
+		case <-ctx.Done():
 		}
-		mockInformer := func(_ context.Context, c chan<- []string) error {
-			c <- []string{"4.3.2.1", "4.3.2.1"}
-			c <- []string{"1.2.3.4"} // flush
-			return nil
-		}
-		ctx, cl := context.WithCancel(context.Background())
-		defer cl()
-		go cniEventHandler(ctx, targetCNIcfg, mockTargetSetter, mockInformer)
-
-		require.Eventually(t, func() bool {
-			mutex.Lock()
-			defer mutex.Unlock()
-			return reflect.DeepEqual(targetSet, []string{"1.2.3.4"})
-		}, wait.ForeverTestTimeout, time.Millisecond*100)
-
-		require.Eventually(t, func() bool {
-			return reflect.DeepEqual(cniTGARNs, []string{"foo"})
-		}, wait.ForeverTestTimeout, time.Millisecond*100)
-	})
+		return nil
+	}
+	informer := func(_ context.Context, c chan<- []aws.CNIEndpoint) error {
+		c <- []aws.CNIEndpoint{}
+		c <- endpoints
+		return nil
+	}
+	go cniEventHandler(ctx, config, setTargets, informer)
+	select {
+	case got := <-updates:
+		require.Equal(t, update{endpoints, groups}, got)
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("timed out waiting for target update")
+	}
 }
 
 func TestCountByIngressType(t *testing.T) {

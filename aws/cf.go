@@ -40,6 +40,7 @@ type Stack struct {
 	OwnerIngress             string
 	CWAlarmConfigHash        string
 	TargetGroupARNs          []string
+	httpTargetGroupARN       string
 	WAFWebACLID              string
 	CertificateARNs          map[string]time.Time
 	tags                     map[string]string
@@ -100,6 +101,10 @@ func (s *Stack) Err() error {
 		return fmt.Errorf("unexpected status %s: %s", s.status, s.statusReason)
 	}
 	return fmt.Errorf("unexpected status %s", s.status)
+}
+
+func (spec *stackSpec) hasSeparateHTTPTargetGroup() bool {
+	return !spec.httpDisabled && (spec.httpTargetPort != spec.targetPort || spec.forceSeparateHTTPTargetGroup)
 }
 
 type stackOutput map[string]string
@@ -184,6 +189,7 @@ type stackSpec struct {
 	targetHTTPS                       bool
 	httpDisabled                      bool
 	httpTargetPort                    uint
+	forceSeparateHTTPTargetGroup      bool
 	timeoutInMinutes                  int32
 	stackTerminationProtection        bool
 	idleConnectionTimeoutSeconds      uint
@@ -277,7 +283,7 @@ func createStack(ctx context.Context, svc CloudFormationAPI, spec *stackSpec) (s
 		)
 	}
 
-	if !spec.httpDisabled && spec.httpTargetPort != spec.targetPort {
+	if spec.hasSeparateHTTPTargetGroup() {
 		params.Parameters = append(
 			params.Parameters,
 			cfParam(parameterTargetGroupHTTPTargetPortParameter, fmt.Sprintf("%d", spec.httpTargetPort)),
@@ -360,7 +366,7 @@ func updateStack(ctx context.Context, svc CloudFormationAPI, spec *stackSpec) (s
 		)
 	}
 
-	if !spec.httpDisabled && spec.httpTargetPort != spec.targetPort {
+	if spec.hasSeparateHTTPTargetGroup() {
 		params.Parameters = append(
 			params.Parameters,
 			cfParam(parameterTargetGroupHTTPTargetPortParameter, fmt.Sprintf("%d", spec.httpTargetPort)),
@@ -548,6 +554,7 @@ func mapToManagedStack(stack *types.Stack) *Stack {
 		LoadBalancerARN:          outputs.loadBalancerARN(),
 		DNSName:                  outputs.dnsName(),
 		TargetGroupARNs:          outputs.targetGroupARNs(),
+		httpTargetGroupARN:       outputs[outputHTTPTargetGroupARN],
 		Scheme:                   parameters[parameterLoadBalancerSchemeParameter],
 		SecurityGroup:            parameters[parameterLoadBalancerSecurityGroupParameter],
 		SSLPolicy:                parameters[parameterListenerSslPolicyParameter],
