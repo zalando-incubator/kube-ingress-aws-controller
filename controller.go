@@ -17,6 +17,7 @@ import (
 	"github.com/zalando-incubator/kube-ingress-aws-controller/aws"
 	"github.com/zalando-incubator/kube-ingress-aws-controller/certs"
 	"github.com/zalando-incubator/kube-ingress-aws-controller/kubernetes"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
@@ -44,6 +45,7 @@ var (
 	albUnhealthyThresholdCount    uint
 	nlbHealthyThresholdCount      uint
 	targetPort                    uint
+	targetPortName                string
 	albHTTPTargetPort             uint
 	nlbHTTPTargetPort             uint
 	targetHTTPS                   bool
@@ -128,9 +130,10 @@ func loadSettings() error {
 		Default(strconv.FormatUint(aws.DefaultHealthCheckPort, 10)).UintVar(&healthCheckPort)
 	kingpin.Flag("target-port", "sets the target port for the created target groups").
 		Default(strconv.FormatUint(aws.DefaultTargetPort, 10)).UintVar(&targetPort)
-	kingpin.Flag("alb-http-target-port", "Sets the target port for ALB HTTP listener different from --target-port.").
+	kingpin.Flag("target-port-name", "Name of the TCP container port to resolve per Pod for AWSCNI targets.").StringVar(&targetPortName)
+	kingpin.Flag("alb-http-target-port", "Overrides the numeric target port for the ALB HTTP listener.").
 		UintVar(&albHTTPTargetPort)
-	kingpin.Flag("nlb-http-target-port", "Sets the target port for NLB HTTP listener different from --target-port. Requires --nlb-http-enabled.").
+	kingpin.Flag("nlb-http-target-port", "Overrides the numeric target port for the NLB HTTP listener. Requires --nlb-http-enabled.").
 		UintVar(&nlbHTTPTargetPort)
 	kingpin.Flag("target-https", "sets the target protocol to https").
 		Default("false").BoolVar(&targetHTTPS)
@@ -234,6 +237,15 @@ func loadSettings() error {
 		// complex selector formats possible, late validation by the k8s client
 		if targetCNIPodLabelSelector == "" {
 			return fmt.Errorf("target-cni-pod-labelselector definition cannot be empty when target-access-mode is set to %s", aws.TargetAccessModeAWSCNI)
+		}
+	}
+
+	if targetPortName != "" {
+		if targetAccessMode != aws.TargetAccessModeAWSCNI {
+			return fmt.Errorf("--target-port-name requires --target-access-mode=%s", aws.TargetAccessModeAWSCNI)
+		}
+		if errs := validation.IsValidPortName(targetPortName); len(errs) != 0 {
+			return fmt.Errorf("invalid --target-port-name %q: %s", targetPortName, strings.Join(errs, "; "))
 		}
 	}
 
@@ -373,6 +385,7 @@ func main() {
 		WithInternalDomainsDenyResponseStatusCode(denyInternalRespStatusCode).
 		WithInternalDomainsDenyResponseContenType(denyInternalRespContentType).
 		WithTargetAccessMode(targetAccessMode).
+		WithTargetPortName(targetPortName).
 		WithTargetGroupProtocolVersion(targetGroupProtocolVersion)
 
 	log.Debug("certs.NewCachingProvider")
@@ -412,7 +425,7 @@ func main() {
 		if err = kubeAdapter.NewInclusterConfigClientset(ctx); err != nil {
 			log.Fatal(err)
 		}
-		kubeAdapter.WithTargetCNIPodSelector(targetCNINamespace, targetCNIPodLabelSelector)
+		kubeAdapter.WithTargetCNIPodSelector(targetCNINamespace, targetCNIPodLabelSelector).WithTargetCNIPortName(targetPortName)
 	}
 
 	certificatesPerALB := maxCertsPerALB

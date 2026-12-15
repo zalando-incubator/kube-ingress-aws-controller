@@ -387,7 +387,11 @@ func (w *worker) doWork(ctx context.Context) (problems *problem.List) {
 			log.WithField("stack", loadBalancer.stack.Name).Warn("Stack is marked for deletion but still has ingresses assigned; " +
 				"keeping it. This is unexpected, please check the load balancers of this cluster and report it.")
 		}
-		switch loadBalancer.Status() {
+		status := loadBalancer.Status()
+		if status == ready && !loadBalancer.clusterLocal && loadBalancer.stack.IsComplete() && w.awsAdapter.NeedsSeparateHTTPTargetGroup(loadBalancer.stack) {
+			status = update
+		}
+		switch status {
 		case delete:
 			w.deleteStack(ctx, loadBalancer, problems)
 		case missing:
@@ -770,47 +774,43 @@ func getCloudWatchAlarmsFromConfigMap(configMap *kubernetes.ConfigMap) aws.Cloud
 	return configList
 }
 
-// cniEventHandler syncronizes the events from kubernetes and the status updates from the load balancer controller.
-// Events updates a rate limited.
+// cniEventHandler reconciles the latest Pod and target-group snapshots at a limited rate.
 func cniEventHandler(ctx context.Context, targetCNIcfg *aws.TargetCNIconfig,
-	targetSetter func(context.Context, []string, []string) error, informer func(context.Context, chan<- []string) error) {
+	targetSetter func(context.Context, []aws.CNIEndpoint, []aws.CNITargetGroup) error, informer func(context.Context, chan<- []aws.CNIEndpoint) error) {
 	log.Infoln("Starting CNI event handler")
 
 	rateLimiter := time.NewTicker(cniEventRateLimit)
 	defer rateLimiter.Stop()
 
-	endpointCh := make(chan []string, 10)
+	endpointCh := make(chan []aws.CNIEndpoint, 10)
 	go func() {
-		err := informer(ctx, endpointCh)
-		if err != nil {
+		if err := informer(ctx, endpointCh); err != nil && ctx.Err() == nil {
 			log.Errorf("Informer failed: %v", err)
-			return
 		}
 	}()
 
-	var cniTargetGroupARNs, endpoints []string
+	var groups []aws.CNITargetGroup
+	var endpoints []aws.CNIEndpoint
+	var pending bool
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case cniTargetGroupARNs = <-targetCNIcfg.TargetGroupCh:
-			log.Debugf("new message target groups: %v", cniTargetGroupARNs)
+		case groups = <-targetCNIcfg.TargetGroupCh:
+			pending = true
+			log.Debugf("new message target groups: %v", groups)
 		case endpoints = <-endpointCh:
+			pending = true
 			log.Debugf("new message endpoints: %v", endpoints)
-		}
-
-		// prevent cleanup due to startup inconsistenty, arns and endpoints can be empty but never nil
-		if cniTargetGroupARNs == nil || endpoints == nil {
-			continue
-		}
-		if len(endpointCh) > 0 || len(targetCNIcfg.TargetGroupCh) > 0 {
-			log.Debugf("flushing, messages queued: %d:%d", len(endpointCh), len(cniTargetGroupARNs))
-			continue
-		}
-		<-rateLimiter.C
-		err := targetSetter(ctx, endpoints, cniTargetGroupARNs)
-		if err != nil {
-			log.Error(err)
+		case <-rateLimiter.C:
+			// Nil means a snapshot has not arrived. Empty is a valid desired state.
+			if !pending || endpoints == nil || groups == nil || len(endpointCh) > 0 || len(targetCNIcfg.TargetGroupCh) > 0 {
+				continue
+			}
+			pending = false
+			if err := targetSetter(ctx, endpoints, groups); err != nil {
+				log.Error(err)
+			}
 		}
 	}
 }

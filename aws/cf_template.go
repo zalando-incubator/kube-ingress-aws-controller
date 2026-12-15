@@ -148,7 +148,7 @@ func generateTemplate(spec *stackSpec) (string, error) {
 	if !spec.httpDisabled {
 		// Use the same target group for HTTP Listener or create another one if needed
 		httpTargetGroupName := httpsTargetGroupName
-		if spec.httpTargetPort != spec.targetPort {
+		if spec.hasSeparateHTTPTargetGroup() {
 			httpTargetGroupName = "TGHTTP"
 			template.Parameters[parameterTargetGroupHTTPTargetPortParameter] = &cloudformation.Parameter{
 				Type:        "Number",

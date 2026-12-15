@@ -266,8 +266,12 @@ func describeTargetGroups(ctx context.Context, elbv2svc ELBV2API) (map[string]st
 }
 
 // map the target group slice into specific types such as instance, ip, etc
-func categorizeTargetTypeInstance(ctx context.Context, elbv2svc ELBV2API, allTGARNs []string) (map[elbv2Types.TargetTypeEnum][]string, error) {
-	targetTypes := make(map[elbv2Types.TargetTypeEnum][]string)
+func categorizeTargetGroups(ctx context.Context, elbv2svc ELBV2API, allTGARNs []string) (map[elbv2Types.TargetTypeEnum][]elbv2Types.TargetGroup, error) {
+	targetTypes := make(map[elbv2Types.TargetTypeEnum][]elbv2Types.TargetGroup)
+	managed := make(map[string]struct{}, len(allTGARNs))
+	for _, arn := range allTGARNs {
+		managed[arn] = struct{}{}
+	}
 	paginator := elbv2.NewDescribeTargetGroupsPaginator(elbv2svc, &elbv2.DescribeTargetGroupsInput{})
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
@@ -275,15 +279,12 @@ func categorizeTargetTypeInstance(ctx context.Context, elbv2svc ELBV2API, allTGA
 			return targetTypes, fmt.Errorf("failed to get describe target groups page: %w", err)
 		}
 		for _, tg := range page.TargetGroups {
-			for _, v := range allTGARNs {
-				if v != aws.ToString(tg.TargetGroupArn) {
-					continue
-				}
-				targetTypes[tg.TargetType] = append(targetTypes[tg.TargetType], aws.ToString(tg.TargetGroupArn))
+			if _, ok := managed[aws.ToString(tg.TargetGroupArn)]; ok {
+				targetTypes[tg.TargetType] = append(targetTypes[tg.TargetType], tg)
 			}
 		}
 	}
-	log.Debugf("categorized target group arns: %#v", targetTypes)
+	log.Debugf("categorized target groups: %#v", targetTypes)
 	return targetTypes, nil
 }
 
