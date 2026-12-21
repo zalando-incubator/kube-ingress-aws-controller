@@ -316,6 +316,9 @@ Please also note that the worker nodes will need the right permission to describ
 
 ```
 
+The three `iam:*ServerCertificate*` permissions are only needed to use IAM server certificates. If all your
+certificates are in ACM, you can run the controller with `--disable-iam-certificates` and leave them out.
+
 The decision of how to grant these roles is out of scope for this document and depends on your setup. Possible options are:
 
 - assigning an AWS IAM Instance Profile with an IAM role including all the above permissions to the nodes of the cluster

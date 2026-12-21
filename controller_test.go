@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zalando-incubator/kube-ingress-aws-controller/certs"
+	"github.com/zalando-incubator/kube-ingress-aws-controller/certs/fake"
 	"github.com/zalando-incubator/kube-ingress-aws-controller/kubernetes"
 )
 
@@ -32,6 +34,7 @@ func TestDefaultLoadSettings(t *testing.T) {
 	require.Equal(t, map[string]string{}, additionalStackTags)
 	require.Equal(t, 1*time.Hour, certTTL)
 	require.Equal(t, "", certFilterTag)
+	require.Equal(t, false, disableIAMCertificates)
 	require.Equal(t, "/kube-system/healthz", healthCheckPath)
 	require.Equal(t, uint(9999), healthCheckPort)
 	require.Equal(t, uint(0), albHTTPTargetPort)
@@ -80,4 +83,40 @@ func TestDefaultLoadSettings(t *testing.T) {
 	require.Equal(t, "text/plain", denyInternalRespContentType)
 	require.Equal(t, 401, denyInternalRespStatusCode)
 	require.Equal(t, fmt.Sprintf("*%s", kubernetes.DefaultClusterLocalDomain), defaultInternalDomains)
+}
+
+type fakeCertificatesProviderFactory struct {
+	acm, iam                   *fake.CertificateProvider
+	acmFilterTag, iamFilterTag string
+}
+
+func (f *fakeCertificatesProviderFactory) NewACMCertificateProvider(certFilterTag string) certs.CertificatesProvider {
+	f.acmFilterTag = certFilterTag
+	return f.acm
+}
+
+func (f *fakeCertificatesProviderFactory) NewIAMCertificateProvider(certFilterTag string) certs.CertificatesProvider {
+	f.iamFilterTag = certFilterTag
+	return f.iam
+}
+
+func TestCertificatesProviders(t *testing.T) {
+	t.Run("ACM and IAM by default", func(t *testing.T) {
+		f := &fakeCertificatesProviderFactory{acm: &fake.CertificateProvider{}, iam: &fake.CertificateProvider{}}
+		got := certificatesProviders(f, "team=a", false)
+		require.Len(t, got, 2)
+		require.Same(t, f.acm, got[0])
+		require.Same(t, f.iam, got[1])
+		require.Equal(t, "team=a", f.acmFilterTag)
+		require.Equal(t, "team=a", f.iamFilterTag)
+	})
+
+	t.Run("only ACM when IAM is disabled", func(t *testing.T) {
+		f := &fakeCertificatesProviderFactory{acm: &fake.CertificateProvider{}, iam: &fake.CertificateProvider{}}
+		got := certificatesProviders(f, "team=a", true)
+		require.Len(t, got, 1)
+		require.Same(t, f.acm, got[0])
+		require.Equal(t, "team=a", f.acmFilterTag)
+		require.Empty(t, f.iamFilterTag)
+	})
 }

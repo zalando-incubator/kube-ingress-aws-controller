@@ -52,6 +52,7 @@ var (
 	disableInstrumentedHttpClient bool
 	certTTL                       time.Duration
 	certFilterTag                 string
+	disableIAMCertificates        bool
 	stackTerminationProtection    bool
 	additionalStackTags           = make(map[string]string)
 	idleConnectionTimeout         time.Duration
@@ -122,6 +123,8 @@ func loadSettings() error {
 		Default(defaultCertTTL).DurationVar(&certTTL)
 	kingpin.Flag("cert-filter-tag", "sets a tag so the ingress controller only consider ACM or IAM certificates that have this tag set when adding a certificate to a load balancer.").
 		Default("").StringVar(&certFilterTag)
+	kingpin.Flag("disable-iam-certificates", "disables looking up IAM server certificates, so only ACM certificates are used. Use it when the controller's credentials have no IAM permissions.").
+		Default("false").BoolVar(&disableIAMCertificates)
 	kingpin.Flag("health-check-path", "sets the health check path for the created target groups").
 		Default(aws.DefaultHealthCheckPath).StringVar(&healthCheckPath)
 	kingpin.Flag("health-check-port", "sets the health check port for the created target groups").
@@ -376,12 +379,14 @@ func main() {
 		WithTargetGroupProtocolVersion(targetGroupProtocolVersion)
 
 	log.Debug("certs.NewCachingProvider")
+	if disableIAMCertificates {
+		log.Info("IAM certificates are disabled, only ACM certificates are used")
+	}
 	certificatesProvider, err := certs.NewCachingProvider(
 		ctx,
 		certPollingInterval,
 		blacklistCertArnMap,
-		awsAdapter.NewACMCertificateProvider(certFilterTag),
-		awsAdapter.NewIAMCertificateProvider(certFilterTag),
+		certificatesProviders(awsAdapter, certFilterTag, disableIAMCertificates)...,
 	)
 	if err != nil {
 		log.Fatal(err)
@@ -470,4 +475,19 @@ func handleTerminationSignals(cancelFunc func(), signals ...os.Signal) {
 	signal.Notify(sigsc, signals...)
 	<-sigsc
 	cancelFunc()
+}
+
+type certificatesProviderFactory interface {
+	NewACMCertificateProvider(certFilterTag string) certs.CertificatesProvider
+	NewIAMCertificateProvider(certFilterTag string) certs.CertificatesProvider
+}
+
+// certificatesProviders returns the providers the controller loads certificates
+// from: ACM always, and IAM unless disableIAM is set.
+func certificatesProviders(factory certificatesProviderFactory, certFilterTag string, disableIAM bool) []certs.CertificatesProvider {
+	providers := []certs.CertificatesProvider{factory.NewACMCertificateProvider(certFilterTag)}
+	if !disableIAM {
+		providers = append(providers, factory.NewIAMCertificateProvider(certFilterTag))
+	}
+	return providers
 }
