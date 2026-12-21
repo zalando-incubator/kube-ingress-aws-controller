@@ -760,6 +760,73 @@ built from this codebase. You can deploy it with 2 easy steps:
 If you use [Kops](https://github.com/kubernetes/kops) to create your
 cluster, please use our [deployment guide for Kops](deploy/kops.md)
 
+## Flags
+
+All supported command-line flags defined in [`controller.go`](controller.go) (also available via `--help`):
+
+| Flag | Default | Env | Description |
+|---|---|---|---|
+| `--version` | `false` | | Print version and exit. |
+| `--debug` | `false` | | Enable debug logging level. |
+| `--quiet` | `false` | | Enable quiet logging (`warn` level). |
+| `--api-server-base-url` | `""` | `API_SERVER_BASE_URL` | Kubernetes API server base URL; if empty uses in-cluster config, otherwise uses `InsecureConfig` (e.g. `kubectl proxy`). |
+| `--polling-interval` | `30s` | `POLLING_INTERVAL` | Polling interval for ingress resources (`time.ParseDuration`). |
+| `--creation-timeout` | `5m0s` | `CREATION_TIMEOUT` | CloudFormation stack creation timeout (`>= 1min`, `time.ParseDuration`). |
+| `--cert-polling-interval` | `30m0s` | `CERT_POLLING_INTERVAL` | Polling interval for certificate cache refresh (`time.ParseDuration`). |
+| `--disable-sni-support` | `false` | | Disable SNI support, limiting certificates per ALB to 1. |
+| `--disable-instrumented-http-client` | `false` | | Disable the instrumented HTTP client. |
+| `--stack-termination-protection` | `false` | | Enable termination protection on managed CloudFormation stacks. |
+| `--additional-stack-tags` | | | Additional custom tags (`key=value`) on managed CloudFormation stacks. |
+| `--cert-ttl-timeout` | `1h` | | How long a certificate is kept on an old ALB being decommissioned. |
+| `--cert-filter-tag` | `""` | | Only consider ACM/IAM certificates carrying this `key=value` tag. |
+| `--health-check-path` | `"/kube-system/healthz"` | | Health check path for created target groups. |
+| `--health-check-port` | `9999` | | Health check port for created target groups (`1`–`65535`). |
+| `--target-port` | `9999` | | Target port for created target groups (`1`–`65535`). |
+| `--alb-http-target-port` | `0` | | Target port for the ALB HTTP listener when different from `--target-port`. |
+| `--nlb-http-target-port` | `0` | | Target port for the NLB HTTP listener when different from `--target-port` (requires `--nlb-http-enabled`). |
+| `--target-https` | `false` | | Set target protocol to HTTPS. |
+| `--health-check-interval` | `10s` | | Health check interval for target groups (`time.ParseDuration`). |
+| `--health-check-timeout` | `5s` | | Health check timeout for target groups (`time.ParseDuration`). |
+| `--alb-healthy-threshold-count` | `5` | | Consecutive successful health checks for ALB healthy threshold (`2`–`10`). |
+| `--alb-unhealthy-threshold-count` | `2` | | Consecutive failed health checks for ALB unhealthy threshold (`2`–`10`). |
+| `--nlb-healthy-threshold-count` | `3` | | Consecutive health checks for NLB healthy/unhealthy threshold (`2`–`10`). |
+| `--idle-connection-timeout` | `1m0s` | | Idle connection timeout for ALBs (`1s`–`4000s`). |
+| `--deregistration-delay-timeout` | `5m0s` | | Deregistration delay timeout for target groups (`1s`–`3600s`). |
+| `--min-load-balancer-age` | `6m` | | Delay before updating ingress status on newly created load balancers. |
+| `--metrics-address` | `":7979"` | | Address where Prometheus metrics are served. |
+| `--ingress-class-filter` | `""` | | Comma-separated `kubernetes.io/ingress.class` values to filter on. |
+| `--controller-id` | `"kube-ingress-aws-controller"` | | Token used to differentiate resources across multiple controller instances. |
+| `--cluster-id` | `""` | | Cluster ID for `kubernetes.io/cluster/<cluster-id>` tags (auto-discovered on EC2 if unset). |
+| `--vpc-id` | `""` | | VPC ID for subnet lookup (auto-discovered on EC2 if unset). |
+| `--cluster-local-domain` | `""` | | Domain suffix skipped for AWS load balancer creation (e.g. `cluster.local`). |
+| `--max-certs-alb` | `24` | | Maximum certificates attached to an ALB (cannot exceed `24`). |
+| `--ssl-policy` | `"ELBSecurityPolicy-2016-08"` | | Default SSL security policy for HTTPS listeners (values in `aws.SSLPoliciesList`). |
+| `--nlb-alpn-policy` | `"None"` | | ALPN policy for NLB TLS listeners (`HTTP1Only`, `HTTP2Only`, `HTTP2Optional`, `HTTP2Preferred`, `None`). |
+| `--blacklist-certificate-arns` | | | Certificate ARNs ignored by the controller. |
+| `--ip-addr-type` | `"ipv4"` | | Load balancer IP address type (`ipv4`, `dualstack`). |
+| `--target-group-ip-addr-type` | `"ipv4"` | | Target group IP address type (`ipv4`, `ipv6`). |
+| `--logs-s3-bucket` | `""` | | S3 bucket used for ALB access logs. |
+| `--logs-s3-prefix` | `""` | | Prefix within the S3 bucket for ALB access logs. |
+| `--aws-waf-web-acl-id` | `""` | | WAF/WAFv2 Web ACL ID or ARN associated with ALBs. |
+| `--cloudwatch-alarms-config-map` | `""` | | ConfigMap (`namespace/config-map-name`) for CloudWatch alarm config. |
+| `--redirect-http-to-https` | `false` | | Configure HTTP listener to redirect to HTTPS (ALB only). |
+| `--load-balancer-type` | `"application"` | | Default load balancer type (`application`, `network`). |
+| `--nlb-zone-affinity` | `"any_availability_zone"` | | NLB Route53 DNS routing policy (`availability_zone_affinity`, `partial_availability_zone_affinity`, `any_availability_zone`). |
+| `--nlb-cross-zone` | `false` | | Enable cross-zone load balancing on NLBs. |
+| `--nlb-http-enabled` | `false` | | Enable HTTP (port 80) on NLBs. |
+| `--nlb-proxy-protocol-v2-enabled` | `false` | | Enable Proxy Protocol v2 on NLB target groups. |
+| `--nlb-preserve-client-ip-disabled` | `false` | | Disable client IP preservation on NLB target groups. |
+| `--zonal-shift-enabled` | `false` | | Enable ARC zonal shift integration (`zonal_shift.config.enabled`) on ALB/NLB. |
+| `--deny-internal-domains` | `false` | | Add an ALB listener rule denying requests whose `Host` matches `--internal-domains`. |
+| `--internal-domains` | `"*.cluster.local"` | | Internal domain patterns blocked when `--deny-internal-domains` is set (repeatable). |
+| `--deny-internal-domains-response` | `"Unauthorized"` | | Response body when denying an internal domain. |
+| `--deny-internal-domains-response-content-type` | `"text/plain"` | | Response `Content-Type` when denying an internal domain. |
+| `--deny-internal-domains-response-status-code` | `401` | | Response HTTP status code when denying an internal domain. |
+| `--target-access-mode` | *(required)* | | Target group type and discovery mode (`HostPort`, `AWSCNI`, `Legacy`). |
+| `--target-cni-namespace` | `""` | | Namespace for ingress pods in `AWSCNI` mode (required when `--target-access-mode=AWSCNI`). |
+| `--target-cni-pod-labelselector` | `""` | | Pod label selector for ingress pods in `AWSCNI` mode (required when `--target-access-mode=AWSCNI`). |
+| `--target-group-protocol-version` | `"HTTP1"` | | ALB target group protocol version (`HTTP1`, `HTTP2`, `GRPC`). |
+
 ## Running multiple instances
 
 In some cases it might be useful to run multiple instances of this controller:
