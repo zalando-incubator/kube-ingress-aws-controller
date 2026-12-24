@@ -357,6 +357,27 @@ func detachTargetGroupsFromAutoScalingGroup(ctx context.Context, svc AutoScaling
 	})
 }
 
+// filterAttachedTargetGroups returns those of targetGroupARNs that are attached to the auto scaling group.
+func filterAttachedTargetGroups(ctx context.Context, svc AutoScalingAPI, targetGroupARNs []string, autoScalingGroupName string) ([]string, error) {
+	paginator := autoscaling.NewDescribeLoadBalancerTargetGroupsPaginator(svc, &autoscaling.DescribeLoadBalancerTargetGroupsInput{
+		AutoScalingGroupName: aws.String(autoScalingGroupName),
+	})
+
+	var attachedARNs []string
+	for paginator.HasMorePages() {
+		resp, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, tg := range resp.LoadBalancerTargetGroups {
+			if tgARN := aws.ToString(tg.LoadBalancerTargetGroupARN); inStrSlice(tgARN, targetGroupARNs) {
+				attachedARNs = append(attachedARNs, tgARN)
+			}
+		}
+	}
+	return attachedARNs, nil
+}
+
 // Processes slice in chunks
 // Stops and returns on the first error encountered
 func processChunked(slice []string, chunkSize int, process func(chunk []string) error) error {

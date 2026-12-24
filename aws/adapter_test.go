@@ -10,6 +10,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/autoscaling"
+	autoscalingtypes "github.com/aws/aws-sdk-go-v2/service/autoscaling/types"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	elbv2 "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
 	elbv2Types "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2/types"
@@ -1709,13 +1710,21 @@ func TestAdapterGetStack(t *testing.T) {
 }
 
 func TestAdapterDeleteStack(t *testing.T) {
+	attached := func(arns ...string) *fake.APIResponse {
+		states := make([]autoscalingtypes.LoadBalancerTargetGroupState, 0, len(arns))
+		for _, arn := range arns {
+			states = append(states, autoscalingtypes.LoadBalancerTargetGroupState{LoadBalancerTargetGroupARN: aws.String(arn)})
+		}
+		return fake.R(&autoscaling.DescribeLoadBalancerTargetGroupsOutput{LoadBalancerTargetGroups: states}, nil)
+	}
+
 	for _, test := range []struct {
-		name        string
-		cfOutputs   fake.CFOutputs
-		asgOutputs  fake.ASGOutputs
-		targetedASG map[string]*autoScalingGroupDetails
-		autoscaling AutoScalingAPI
-		wantErr     bool
+		name         string
+		cfOutputs    fake.CFOutputs
+		asgOutputs   fake.ASGOutputs
+		targetedASG  map[string]*autoScalingGroupDetails
+		wantDetached []string
+		wantErr      bool
 	}{
 		{
 			name: "successful delete, no targeted ASGs",
@@ -1742,8 +1751,54 @@ func TestAdapterDeleteStack(t *testing.T) {
 				"asg-1": {name: "asg-1"},
 			},
 			asgOutputs: fake.ASGOutputs{
-				DetachLoadBalancerTargetGroups: fake.R(nil, nil),
+				DescribeLoadBalancerTargetGroups: attached("tg-1", "tg-2"),
+				DetachLoadBalancerTargetGroups:   fake.R(nil, nil),
 			},
+			wantDetached: []string{"tg-1", "tg-2"},
+		},
+		{
+			name: "deletes the stack without detaching when no target group is attached to the targeted ASG",
+			cfOutputs: fake.CFOutputs{
+				DeleteStack:                 fake.R(fake.MockDeleteStackOutput("stack-id"), nil),
+				UpdateTerminationProtection: fake.R(nil, nil),
+			},
+			targetedASG: map[string]*autoScalingGroupDetails{
+				"asg-1": {name: "asg-1"},
+			},
+			asgOutputs: fake.ASGOutputs{
+				DescribeLoadBalancerTargetGroups: attached(),
+				DetachLoadBalancerTargetGroups:   fake.R(nil, fake.ErrDummy),
+			},
+		},
+		{
+			name: "detaches only the stack's target groups that are attached to the targeted ASG",
+			cfOutputs: fake.CFOutputs{
+				DeleteStack:                 fake.R(fake.MockDeleteStackOutput("stack-id"), nil),
+				UpdateTerminationProtection: fake.R(nil, nil),
+			},
+			targetedASG: map[string]*autoScalingGroupDetails{
+				"asg-1": {name: "asg-1"},
+			},
+			asgOutputs: fake.ASGOutputs{
+				DescribeLoadBalancerTargetGroups: attached("tg-2", "tg-of-another-stack"),
+				DetachLoadBalancerTargetGroups:   fake.R(nil, nil),
+			},
+			wantDetached: []string{"tg-2"},
+		},
+		{
+			name: "fails when describing the target groups of a targeted ASG fails",
+			cfOutputs: fake.CFOutputs{
+				DeleteStack:                 fake.R(fake.MockDeleteStackOutput("stack-id"), nil),
+				UpdateTerminationProtection: fake.R(nil, nil),
+			},
+			targetedASG: map[string]*autoScalingGroupDetails{
+				"asg-1": {name: "asg-1"},
+			},
+			asgOutputs: fake.ASGOutputs{
+				DescribeLoadBalancerTargetGroups: fake.R(nil, fake.ErrDummy),
+				DetachLoadBalancerTargetGroups:   fake.R(nil, nil),
+			},
+			wantErr: true,
 		},
 		{
 			name: "fails when detaching target groups from a targeted ASG fails",
@@ -1755,23 +1810,36 @@ func TestAdapterDeleteStack(t *testing.T) {
 				"asg-1": {name: "asg-1"},
 			},
 			asgOutputs: fake.ASGOutputs{
-				DetachLoadBalancerTargetGroups: fake.R(nil, fake.ErrDummy),
+				DescribeLoadBalancerTargetGroups: attached("tg-1", "tg-2"),
+				DetachLoadBalancerTargetGroups:   fake.R(nil, fake.ErrDummy),
 			},
-			wantErr: true,
+			wantDetached: []string{"tg-1", "tg-2"},
+			wantErr:      true,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			a := newTestAdapterForStackLifecycle(test.cfOutputs)
 			a.TargetedAutoScalingGroups = test.targetedASG
-			a.autoscaling = &fake.ASGClient{Outputs: test.asgOutputs}
+			var detached []string
+			a.autoscaling = &fake.ASGClient{
+				T:       t,
+				Outputs: test.asgOutputs,
+				Inputs: fake.ASGInputs{
+					DetachLoadBalancerTargetGroups: func(t *testing.T, input *autoscaling.DetachLoadBalancerTargetGroupsInput) {
+						assert.Equal(t, "asg-1", aws.ToString(input.AutoScalingGroupName))
+						detached = append(detached, input.TargetGroupARNs...)
+					},
+				},
+			}
 
-			err := a.DeleteStack(context.Background(), &Stack{Name: "stack-to-delete", TargetGroupARNs: []string{"tg-1"}})
+			err := a.DeleteStack(context.Background(), &Stack{Name: "stack-to-delete", TargetGroupARNs: []string{"tg-1", "tg-2"}})
 
 			if test.wantErr {
 				assert.Error(t, err)
 			} else {
 				assert.NoError(t, err)
 			}
+			assert.Equal(t, test.wantDetached, detached)
 		})
 	}
 }

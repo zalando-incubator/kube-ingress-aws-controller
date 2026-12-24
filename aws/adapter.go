@@ -1024,7 +1024,13 @@ func (a *Adapter) GetStack(ctx context.Context, stackID string) (*Stack, error) 
 // DeleteStack deletes the CloudFormation stack with the given name
 func (a *Adapter) DeleteStack(ctx context.Context, stack *Stack) error {
 	for _, asg := range a.TargetedAutoScalingGroups {
-		if err := detachTargetGroupsFromAutoScalingGroup(ctx, a.autoscaling, stack.TargetGroupARNs, asg.name); err != nil {
+		// Target groups of type ip are never attached to an ASG, and the
+		// detach call fails for target groups that are not attached.
+		attachedARNs, err := filterAttachedTargetGroups(ctx, a.autoscaling, stack.TargetGroupARNs, asg.name)
+		if err != nil {
+			return fmt.Errorf("failed to describe target groups of autoscaling group %q: %w", asg.name, err)
+		}
+		if err := detachTargetGroupsFromAutoScalingGroup(ctx, a.autoscaling, attachedARNs, asg.name); err != nil {
 			return fmt.Errorf("failed to detach target groups from autoscaling group %q: %w", asg.name, err)
 		}
 	}
