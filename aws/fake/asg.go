@@ -13,6 +13,7 @@ type ASGtags map[string]string
 
 type ASGInputs struct {
 	AttachLoadBalancerTargetGroups func(*testing.T, *autoscaling.AttachLoadBalancerTargetGroupsInput)
+	DetachLoadBalancerTargetGroups func(*testing.T, *autoscaling.DetachLoadBalancerTargetGroupsInput)
 }
 
 type ASGOutputs struct {
@@ -50,7 +51,10 @@ func (m *ASGClient) AttachLoadBalancerTargetGroups(ctx context.Context, input *a
 	return nil, m.Outputs.AttachLoadBalancerTargetGroups.err
 }
 
-func (m *ASGClient) DetachLoadBalancerTargetGroups(context.Context, *autoscaling.DetachLoadBalancerTargetGroupsInput, ...func(*autoscaling.Options)) (*autoscaling.DetachLoadBalancerTargetGroupsOutput, error) {
+func (m *ASGClient) DetachLoadBalancerTargetGroups(ctx context.Context, input *autoscaling.DetachLoadBalancerTargetGroupsInput, opts ...func(*autoscaling.Options)) (*autoscaling.DetachLoadBalancerTargetGroupsOutput, error) {
+	if m.Inputs.DetachLoadBalancerTargetGroups != nil {
+		m.Inputs.DetachLoadBalancerTargetGroups(m.T, input)
+	}
 	return nil, m.Outputs.DetachLoadBalancerTargetGroups.err
 }
 
