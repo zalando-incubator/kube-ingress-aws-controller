@@ -46,6 +46,7 @@ func TestDefaultLoadSettings(t *testing.T) {
 	require.Equal(t, uint(2), albUnhealthyThresholdCount)
 	require.Equal(t, uint(3), nlbHealthyThresholdCount)
 	require.Equal(t, uint(9999), targetPort)
+	require.Empty(t, targetPortName)
 	require.Equal(t, ":7979", metricsAddress)
 	require.Equal(t, 1*time.Minute, idleConnectionTimeout)
 	require.Equal(t, 5*time.Minute, deregistrationDelayTimeout)

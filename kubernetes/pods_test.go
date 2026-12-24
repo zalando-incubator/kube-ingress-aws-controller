@@ -4,185 +4,105 @@ package kubernetes
 
 import (
 	"context"
-	"fmt"
-	"reflect"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/zalando-incubator/kube-ingress-aws-controller/aws"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
-// The fake client fails under race tests https://github.com/kubernetes/kubernetes/issues/95372
-func TestAdapter_PodInformer(t *testing.T) {
-	a := Adapter{
-		cniPodNamespace:     "kube-system",
-		cniPodLabelSelector: "application=skipper-ingress",
-	}
-
-	p := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   "skipper-1",
-			Labels: map[string]string{"application": "skipper-ingress"},
-		},
+func runningPod(name, ip string, port int32) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "routing", Labels: map[string]string{"app": "router"}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{
+			{Name: "helper"},
+			{Name: "router", Ports: []corev1.ContainerPort{{Name: "web", ContainerPort: port, Protocol: corev1.ProtocolTCP}}},
+		}},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
-			PodIP:             "1.1.1.1",
+			PodIP:             ip,
 		},
 	}
-	client := fake.NewClientset()
-
-	a.clientset = client
-	pods := make(chan []string, 10)
-
-	t.Run("initial state of five ready pods, a terminating and pending one", func(t *testing.T) {
-		for i := 1; i <= 5; i++ {
-			newPod := p.DeepCopy()
-			newPod.Name = fmt.Sprintf("skipper-%d", i)
-			newPod.Status.PodIP = fmt.Sprintf("1.1.1.%d", i)
-			_, err := client.CoreV1().Pods("kube-system").Create(context.Background(), newPod, metav1.CreateOptions{})
-			require.NoError(t, err)
-		}
-
-		termPod := p.DeepCopy()
-		termPod.Name = "skipper-terminating"
-		termPod.Status.PodIP = "9.9.9.9"
-		termPod.DeletionTimestamp = &metav1.Time{}
-		_, err := client.CoreV1().Pods("kube-system").Create(context.Background(), termPod, metav1.CreateOptions{})
-		require.NoError(t, err)
-
-		pendingPod := p.DeepCopy()
-		pendingPod.Name = "skipper-pending"
-		pendingPod.Status.PodIP = ""
-		_, err = client.CoreV1().Pods("kube-system").Create(context.Background(), pendingPod, metav1.CreateOptions{})
-		require.NoError(t, err)
-	})
-
-	go func() {
-		err := a.PodInformer(context.Background(), pods)
-		require.NoError(t, err)
-	}()
-
-	t.Run("receiving event of 5 pod list", func(t *testing.T) {
-		require.Eventually(t, func() bool {
-			pod, ok := <-pods
-			if !ok {
-				return false
-			}
-			t.Logf("Got pods from channel: %s", pod)
-			require.NotContains(t, pod, "9.9.9.9", "terminating pod should not appear in the initial list")
-			require.NotContains(t, pod, "", "pending pod should not appear in the initial list")
-			return reflect.DeepEqual(pod, []string{"1.1.1.1", "1.1.1.2", "1.1.1.3", "1.1.1.4", "1.1.1.5"})
-		}, wait.ForeverTestTimeout, 200*time.Millisecond)
-		// flush channel
-		time.Sleep(time.Second / 2)
-		for len(pods) > 0 {
-			<-pods
-		}
-	})
-
-	t.Run("deleting one pod triggers updated list", func(t *testing.T) {
-		p, err := client.CoreV1().Pods("kube-system").Get(context.Background(), "skipper-3", metav1.GetOptions{})
-		require.NoError(t, err)
-		delPod := p.DeepCopy()
-		delPod.DeletionTimestamp = &metav1.Time{}
-		// fake client doesn't implement the full delete flow, mocking the status change
-		_, err = client.CoreV1().Pods("kube-system").UpdateStatus(context.Background(), delPod, metav1.UpdateOptions{})
-		require.NoError(t, err)
-		require.NoError(t, client.CoreV1().Pods("kube-system").Delete(context.Background(), "skipper-3", metav1.DeleteOptions{}))
-	})
-
-	t.Run("receiving the update event of only 4 pod list", func(t *testing.T) {
-		require.Eventually(t, func() bool {
-			pod, ok := <-pods
-			if !ok {
-				return false
-			}
-			t.Logf("Got pods from channel: %s", pod)
-			return reflect.DeepEqual(pod, []string{"1.1.1.1", "1.1.1.2", "1.1.1.4", "1.1.1.5"})
-		}, wait.ForeverTestTimeout, 200*time.Millisecond)
-	})
-
-	t.Run("4 new pods created, updates a terminating and pending one", func(t *testing.T) {
-		for i := 6; i <= 9; i++ {
-			newPod := p.DeepCopy()
-			newPod.Name = fmt.Sprintf("skipper-%d", i)
-			newPod.Status.PodIP = fmt.Sprintf("1.1.1.%d", i)
-			_, err := client.CoreV1().Pods("kube-system").Create(context.Background(), newPod, metav1.CreateOptions{})
-			require.NoError(t, err)
-			_, err = client.CoreV1().Pods("kube-system").UpdateStatus(context.Background(), newPod, metav1.UpdateOptions{})
-			require.NoError(t, err)
-		}
-
-		termPod := p.DeepCopy()
-		termPod.Name = "skipper-4"
-		termPod.Status.PodIP = "1.1.1.4"
-		termPod.DeletionTimestamp = &metav1.Time{}
-		_, err := client.CoreV1().Pods("kube-system").UpdateStatus(context.Background(), termPod, metav1.UpdateOptions{})
-		require.NoError(t, err)
-
-		pendingPod := p.DeepCopy()
-		pendingPod.Name = "skipper-pending"
-		pendingPod.Status.PodIP = ""
-		_, err = client.CoreV1().Pods("kube-system").UpdateStatus(context.Background(), pendingPod, metav1.UpdateOptions{})
-		require.NoError(t, err)
-	})
-
-	t.Run("receiving new event of 8 pods list", func(t *testing.T) {
-		require.Eventually(t, func() bool {
-			pod, ok := <-pods
-			if !ok {
-				return false
-			}
-			t.Logf("Got pods from channel: %s", pod)
-			require.NotContains(t, pod, "9.9.9.9", "terminating pod must not be part of the list")
-			require.NotContains(t, pod, "", "pending pod must not be part of the list")
-			return reflect.DeepEqual(pod, []string{"1.1.1.1", "1.1.1.2", "1.1.1.5", "1.1.1.6", "1.1.1.7", "1.1.1.8", "1.1.1.9"})
-		}, wait.ForeverTestTimeout, 200*time.Millisecond)
-	})
 }
 
-func TestPodStatuses(t *testing.T) {
-	t.Run("pod is in status terminating", func(t *testing.T) {
-		require.True(t, isPodTerminating(&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				DeletionTimestamp: &metav1.Time{},
-			},
-		}))
-	})
-	t.Run("pod is not in status terminating", func(t *testing.T) {
-		require.False(t, isPodTerminating(&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				DeletionTimestamp: nil,
-			},
-		}))
-	})
+func TestPodEndpoints(t *testing.T) {
+	first := runningPod("first", "192.0.2.1", 8080)
+	second := runningPod("second", "192.0.2.2", 8081)
+	second.Spec.Containers[1].Ports[0].Protocol = "" // Kubernetes defaults to TCP.
+	udp := runningPod("udp", "192.0.2.3", 8082)
+	udp.Spec.Containers[1].Ports[0].Protocol = corev1.ProtocolUDP
+	missing := runningPod("missing", "192.0.2.4", 8083)
+	missing.Spec.Containers[1].Ports[0].Name = "other"
+	terminating := runningPod("terminating", "192.0.2.5", 8080)
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+	pending := runningPod("pending", "", 8080)
+	pods := []*corev1.Pod{second, pending, udp, first, terminating, missing}
+	require.Equal(t, []aws.CNIEndpoint{
+		{IP: "192.0.2.1", Port: 8080}, {IP: "192.0.2.2", Port: 8081}, {IP: "192.0.2.3"}, {IP: "192.0.2.4"},
+	}, podEndpoints(pods, "web"))
+	require.Equal(t, []aws.CNIEndpoint{
+		{IP: "192.0.2.1"}, {IP: "192.0.2.2"}, {IP: "192.0.2.3"}, {IP: "192.0.2.4"},
+	}, podEndpoints(pods, ""))
+}
 
-	t.Run("pod is running when IP assigned", func(t *testing.T) {
-		require.True(t, isPodRunning(&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   "skipper-1",
-				Labels: map[string]string{"application": "skipper-ingress"},
-			},
-			Status: corev1.PodStatus{
-				ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
-				PodIP:             "1.1.1.1",
-			},
-		}))
-	})
-	t.Run("pod is not running when IP not assigned", func(t *testing.T) {
-		require.False(t, isPodRunning(&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   "skipper-1",
-				Labels: map[string]string{"application": "skipper-ingress"},
-			},
-			Status: corev1.PodStatus{
-				ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
-				PodIP:             "",
-			},
-		}))
-	})
+// The fake client fails under race tests https://github.com/kubernetes/kubernetes/issues/95372
+func TestAdapter_PodInformer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := fake.NewClientset()
+	pods := client.CoreV1().Pods("routing")
+	a := (&Adapter{clientset: client}).WithTargetCNIPodSelector("routing", "app=router").WithTargetCNIPortName("web")
+	updates := make(chan []aws.CNIEndpoint, 10)
+	finished := make(chan error, 1)
+	go func() { finished <- a.PodInformer(ctx, updates) }()
+
+	expect := func(want ...aws.CNIEndpoint) {
+		t.Helper()
+		if want == nil {
+			want = []aws.CNIEndpoint{}
+		}
+		select {
+		case got := <-updates:
+			require.Equal(t, want, got)
+		case err := <-finished:
+			t.Fatalf("informer exited before publishing %v: %v", want, err)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %v", want)
+		}
+	}
+
+	expect() // No Pods at startup is a real, empty snapshot.
+	pod, err := pods.Create(ctx, runningPod("router", "192.0.2.1", 8080), metav1.CreateOptions{})
+	require.NoError(t, err)
+	expect(aws.CNIEndpoint{IP: "192.0.2.1", Port: 8080})
+
+	pod.Spec.Containers[1].Ports[0].ContainerPort = 8081
+	pod, err = pods.Update(ctx, pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	expect(aws.CNIEndpoint{IP: "192.0.2.1", Port: 8081})
+
+	pod.Status.PodIP = "192.0.2.2"
+	pod, err = pods.UpdateStatus(ctx, pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	expect(aws.CNIEndpoint{IP: "192.0.2.2", Port: 8081})
+
+	pod.Spec.Containers[1].Ports = nil
+	_, err = pods.Update(ctx, pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	expect(aws.CNIEndpoint{IP: "192.0.2.2"})
+
+	require.NoError(t, pods.Delete(ctx, pod.Name, metav1.DeleteOptions{}))
+	expect()
+
+	cancel()
+	select {
+	case err := <-finished:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("informer did not stop after cancellation")
+	}
 }
